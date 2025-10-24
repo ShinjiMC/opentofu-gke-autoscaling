@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-nginx-conf
+data:
+  default.conf: |
+    server {
+      listen 80;
+      server_name localhost;
+
+      location / {
+        root /usr/share/nginx/html;
+        index index.html index.htm;
+        try_files $uri $uri/ /index.html;
+      }
+
+      location /api/ {
+        proxy_pass http://backend:4000/;
+        rewrite /api/(.*) /$1 break;
+      }
+
+      location /searchapi/ {
+        proxy_pass http://data-service:4001/;
+        rewrite /searchapi/(.*) /$1 break;
+      }
+    }
