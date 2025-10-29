@@ -597,37 +597,56 @@ Archivo principal que define los **recursos de infraestructura** reales que se c
 2.  **`google_compute_network "vpc_network"`**: Crea una red Virtual Private Cloud (VPC) personalizada llamada `gke-vpc`. Esto aísla los recursos de la aplicación en una red privada.
 3.  **`google_compute_subnetwork "vpc_subnet"`**: Crea una subred llamada `gke-subnet` dentro de la VPC, con un rango de IP (`10.10.0.0/24`) donde vivirán los nodos del clúster.
 4.  **`google_container_cluster "primary"`**: Define y crea el clúster de Google Kubernetes Engine (GKE).
-    - `enable_autopilot = true`: Se configura en modo **Autopilot**. Esto es clave, ya que GKE gestiona automáticamente los nodos, la seguridad y el **autoescalado de la infraestructura (Nodos)**.
+    - Se configura en modo **Standard** (esto se logra al _omitir_ el parámetro `enable_autopilot`). Este modo nos da control granular sobre los grupos de VMs (nodos).
+    - `node_pool { ... }`: Se define explícitamente el grupo de nodos principal. Es aquí donde se configura el **autoescalado de la infraestructura (Nodos)**.
+    - `autoscaling { min_node_count = 1, max_node_count = 4 }`: Esta es la configuración clave de la demostración. Le indica al **Cluster Autoscaler** de GKE que mantenga un mínimo de 1 VM, pero que puede crecer y crear nuevas VMs (hasta un máximo de 4) si la carga de trabajo (Pods) lo requiere.
+    - `node_config { ... }`: Especifica el hardware exacto de las VMs que se crearán (`e2-medium`, disco `pd-standard` de 30GB) para optimizar costos y ajustarse a las cuotas de la capa gratuita.
     - `network` y `subnetwork`: Vincula el clúster a la VPC y subred creadas anteriormente.
     - `deletion_protection = false`: Desactiva la protección contra borrado accidental, permitiendo que el comando `tofu destroy` elimine el clúster limpiamente.
 
 ```hcl
 resource "google_project_service" "gke_api" {
-  service = "container.googleapis.com"
+  service = "container.googleapis.com"
 }
 
 resource "google_compute_network" "vpc_network" {
-  name                    = "gke-vpc"
-  auto_create_subnetworks = false
+  name           
+        = "gke-vpc"
+  auto_create_subnetworks = false
 }
 
 resource "google_compute_subnetwork" "vpc_subnet" {
-  name          = "gke-subnet"
-  ip_cidr_range = "10.10.0.0/24"
-  region        = var.gcp_region
-  network       = google_compute_network.vpc_network.id
+  name          = "gke-subnet"
+  ip_cidr_range = "10.10.0.0/24"
+  region        = var.gcp_region
+  network       = google_compute_network.vpc_network.id
 }
 
 resource "google_container_cluster" "primary" {
-  name     = "gke-autoscaling-cluster"
-  location = var.gcp_region
+  name     = "gke-autoscaling-cluster"
+  location = var.gcp_region
+  network  = google_compute_network.vpc_network.id
+  subnetwork = google_compute_subnetwork.vpc_subnet.id
 
-  enable_autopilot = true
-  network          = google_compute_network.vpc_network.id
-  subnetwork       = google_compute_subnetwork.vpc_subnet.id
-
-  depends_on = [google_project_service.gke_api]
-  deletion_protection = false
+  node_pool {
+    name       = "primary-node-pool"
+    node_count = 1
+    autoscaling {
+      min_node_count = 1
+      max_node_count = 4
+    }
+    node_config {
+      machine_type = "e2-medium"
+      oauth_scopes = [
+        "https://www.googleapis.com/auth/cloud-platform"
+      ]
+      disk_type = "pd-standard"
+      disk_size_gb = 30
+    }
+  }
+ 
+  depends_on          = [google_project_service.gke_api]
+  deletion_protection = false
 }
 ```
 
@@ -768,6 +787,12 @@ Paralelamente, se puede observar con `kubectl get pods --watch` cómo Kubernetes
 
 ![alt text](.docs/nodo_test1.png)
 
+```bash
+ab -t 300 -c 200 "http://{IP_FRONTEND}/searchapi/search?q=a"
+```
+
+![alt text](.docs/vms_1.png)
+
 ### Prueba 2: Carga contra el Backend (ruta /api/)
 
 ```bash
@@ -785,6 +810,25 @@ ab -n 5000 -c 30 "http://{IP_FRONTEND}/api/items"
 Paralelamente, se puede observar con `kubectl get pods --watch` cómo Kubernetes crea los nuevos pods del **backend** (en este caso, `...jhhgx` y `...x9nsv`) para manejar la demanda.
 
 ![alt text](.docs/nodo_test2.png)
+
+### Análisis: Autoescalado de Nodos (VMs) - El Cluster Autoscaler
+
+Las pruebas 1 y 2 demuestran el **autoescalado de Pods (HPA)**. Sin embargo, cuando la carga es lo suficientemente alta y sostenida (como el comando `ab -t 300 -c 200`), el HPA intentará crear tantas réplicas que **ya no cabrán en las VMs existentes**.
+
+Es en este momento cuando entra en acción el **Cluster Autoscaler** de GKE, la funcionalidad que definimos en `gke.tf` con `max_node_count = 4`.
+
+1.  El HPA crea Pods (ej. el pod nº 10, 11, 12...).
+2.  La primera VM está llena. Los nuevos Pods quedan en estado `Pending`.
+3.  El Cluster Autoscaler detecta estos Pods `Pending` y da la orden a Google Cloud de crear una **nueva VM (Nodo)**.
+4.  Este proceso se repite hasta que todos los Pods tengan un lugar donde ejecutarse, o se alcance el límite máximo de 4 VMs.
+
+Una vez que la carga máxima se mantiene durante varios minutos, podemos verificar en la consola de Google Cloud (Compute Engine \> Instancias de VM) que el Cluster Autoscaler ha provisionado con éxito los 4 nodos (VMs) que definimos como máximo en nuestro `node_pool` de OpenTofu.
+
+![](.docs/vms_cloud.png)
+
+En los gráficos de monitorización del clúster de GKE, se puede observar la correlación directa entre la carga y la infraestructura. Se puede apreciar claramente el momento en el tiempo en que el sistema crea la 4ª VM para manejar la demanda de CPU.
+
+![](.docs/metrics_vms.png)
 
 ### 6. Desescalado (Scale-Down)
 

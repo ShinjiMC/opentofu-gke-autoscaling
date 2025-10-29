@@ -17,3 +17,5 @@ Thumbs.db
 *.tfstate
 *.tfstate.backup
 .terraform
+
+*.pdf

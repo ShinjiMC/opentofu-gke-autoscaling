@@ -34,5 +34,8 @@ spec:
               mountPath: /data/db
       volumes:
         - name: mongo-storage
-          persistentVolumeClaim:
-            claimName: mongo-pvc
+          emptyDir: {}
+      # volumes:
+      #   - name: mongo-storage
+      #     persistentVolumeClaim:
+      #       claimName: mongo-pvc
